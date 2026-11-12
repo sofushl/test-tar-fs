@@ -1,0 +1,27 @@
+{
+    "name": "test-tar-fs",
+    "version": "1.0.0",
+    "description": "Test that tar-fs.extract stops writing outside destination directory",
+    "license": "WTFNMFPL",
+    "author": "Sofus Højberg Lind",
+    "private": true,
+    "type": "module",
+    "main": "dist/index.js",
+    "scripts": {
+        "test": "npm run build && NODE_OPTIONS=--experimental-vm-modules jest",
+        "build": "tsc -p ."
+    },
+    "dependencies": {
+        "tar-fs": "^3.1.3"
+    },
+    "devDependencies": {
+        "@types/node": "^26.6.6",
+        "@types/tar-fs": "^2.0.4",
+        "jest": "^30.5.2",
+        "tar-stream": "^3.2.2",
+        "typescript": "^7.0.2"
+    },
+    "allowScripts": {
+        "@parcel/watcher@2.6.0": true
+    }
+}

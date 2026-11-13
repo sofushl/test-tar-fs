@@ -1,0 +1,41 @@
+tar-fs 3.1.3: reject symlink targets with '..' after a normal component.
+
+The existing check resolves the target lexically. A target like d/up/..
+looks inside dest, but if d/up is (now or later in the archive) a symlink,
+the kernel resolves it outside dest. Tests: escape.test.js "each hop ..."
+and "same as above, but the inner symlink is created after the outer one".
+
+Apply from the repo root:   git apply patches/tar-fs+3.1.3.patch
+Remove:                     git apply -R patches/tar-fs+3.1.3.patch
+
+--- a/node_modules/tar-fs/index.js
++++ b/node_modules/tar-fs/index.js
+@@ -223,6 +223,9 @@
+         const dst = path.resolve(path.dirname(name), header.linkname)
+         // strip shifts the resolution anchor, so a relative linkname may now escape - reject regardless of validateSymlinks
+         if (!inCwd(dst) && (validateSymLinks || opts.strip)) return next(new Error(name + ' is not a valid symlink'))
++        // path.resolve above is lexical. A '..' after a normal component climbs from wherever that
++        // component points, and it can be (now or later in the archive) a symlink - reject it.
++        if (validateSymLinks && hasInnerDotDot(header.linkname)) return next(new Error(name + ' is not a valid symlink'))
+ 
+         validateNotSymlink(xfs, dst, path.join(cwd, '.'), function (err, valid) {
+           if (err) return next(err)
+@@ -335,6 +338,18 @@
+   }
+ }
+ 
++function hasInnerDotDot (linkname) {
++  let down = false
++  for (const part of linkname.split('/')) {
++    if (part === '..') {
++      if (down) return true
++    } else if (part !== '' && part !== '.') {
++      down = true
++    }
++  }
++  return false
++}
++
+ function validateNotSymlink (fs, name, root, cb) {
+   if (name === root) return cb(null, true)
+   if (!name.startsWith(root + path.sep)) return cb(null, false)

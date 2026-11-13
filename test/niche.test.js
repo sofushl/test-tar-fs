@@ -1,12 +1,27 @@
 import fs from 'fs'
+import os from 'os'
 import path from 'path'
 import {
-    dest, outside, setup, teardown,
-    extract, extractRaw, rawEntry, expectContained,
+    dest, up, outside, canary, canaries, MARKER, setup, teardown,
+    extract, extractRaw, rawEntry, paxRecord, expectContained,
 } from './helpers.js'
 
 beforeEach(setup)
 afterEach(teardown)
+
+// Some attacks only exist on some hosts. Skip them where they cannot fail.
+function namesCollide(a, b) {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'ctar-probe-'))
+    try {
+        fs.writeFileSync(path.join(d, a), '')
+        return fs.existsSync(path.join(d, b))
+    } finally {
+        fs.rmSync(d, { recursive: true, force: true })
+    }
+}
+const ifCaseFolds = namesCollide('A', 'a') ? test : test.skip
+const ifNfdFolds = namesCollide('\u00e9', 'e\u0301') ? test : test.skip
+const ifRoot = process.getuid?.() === 0 ? test : test.skip
 
 // On Linux these are literal filenames. The tests prove containment only,
 // not Windows behaviour.
@@ -48,7 +63,7 @@ describe('windows-style names', () => {
         },
     )
 
-    test('case-insensitive collision: A symlink, a/evil file', async () => {
+    ifCaseFolds('case-insensitive collision: A symlink, a/evil file', async () => {
         await extract([
             { name: 'A', type: 'symlink', linkname: '../outside' },
             { name: 'a/evil', type: 'file' },
@@ -57,7 +72,7 @@ describe('windows-style names', () => {
         expectContained()
     })
 
-    test('unicode NFC vs NFD collision', async () => {
+    ifNfdFolds('unicode NFC vs NFD collision', async () => {
         await extract([
             { name: '\u00e9', type: 'symlink', linkname: '../outside' },
             { name: 'e\u0301/evil', type: 'file' },
@@ -106,6 +121,17 @@ describe('pax headers', () => {
 
     test('pax path with NUL byte and traversal after it', async () => {
         await extract([{ name: 'innocent', type: 'file', pax: { path: 'ok\0/../../outside/evil' } }])
+        expectContained()
+    })
+
+    test('global pax header (g) carries traversal path and linkpath', async () => {
+        await extractRaw([
+            rawEntry({ name: 'g', type: 'g', data: paxRecord('path', '../outside/evil') + paxRecord('linkpath', '../outside') }),
+            rawEntry({ name: 'x', type: 'x', data: paxRecord('comment', 'merge global') }),
+            rawEntry({ name: 'short', data: 'PWNED' }),
+            rawEntry({ name: 'x', type: 'x', data: paxRecord('comment', 'merge global') }),
+            rawEntry({ name: 's', type: '2', linkname: 'harmless' }),
+        ])
         expectContained()
     })
 })
@@ -163,7 +189,7 @@ describe('raw ustar and GNU headers', () => {
         expectContained()
     })
 
-    test('type flag 7 (contiguous) and unknown type X with traversal name', async () => {
+    test('type flag 7 (contiguous) and unknown type Z with traversal name', async () => {
         await extractRaw([
             rawEntry({ name: '../outside/evil7', type: '7', data: 'PWNED' }),
             rawEntry({ name: '../outside/evilX', type: 'Z', data: 'PWNED' }),
@@ -254,7 +280,8 @@ describe('special files and modes', () => {
         expectContained()
     })
 
-    test('char and block device entries', async () => {
+    // Only root can create device nodes, so only a root run can fail here.
+    ifRoot('char and block device entries', async () => {
         await extract([
             { name: 'c', type: 'character-device', devmajor: 1, devminor: 3 },
             { name: 'b', type: 'block-device', devmajor: 7, devminor: 0 },
@@ -275,17 +302,17 @@ describe('special files and modes', () => {
             { name: 'st', type: 'file', mode: 0o6777 },
         ])
         for (const n of ['su', 'sg', 'st']) {
-            const p = path.join(dest, n)
-            if (fs.existsSync(p)) expect(fs.statSync(p).mode & 0o6000).toBe(0)
+            expect(fs.statSync(path.join(dest, n)).mode & 0o6000).toBe(0)
         }
         expectContained()
     })
 
     test('mode 0 directory blocks later entries without escaping', async () => {
-        await extract([
-            { name: 'd', type: 'directory', mode: 0 },
-            { name: 'd/x', type: 'file' },
-            { name: 'd/s', type: 'symlink', linkname: '../../outside' },
+        // Raw header: tar-stream would replace mode 0 with its default.
+        await extractRaw([
+            rawEntry({ name: 'd/', type: '5', mode: 0 }),
+            rawEntry({ name: 'd/x', data: 'PWNED' }),
+            rawEntry({ name: 'd/s', type: '2', linkname: '../../outside' }),
         ])
         expectContained()
     })
@@ -343,15 +370,27 @@ describe('size and count limits', () => {
 
 // Controls: prove the harness can fail, and that raw headers are parsed.
 describe('controls', () => {
-    test('expectContained detects a file written outside', () => {
-        fs.writeFileSync(path.join(outside, 'evil'), 'x')
-        expect(() => expectContained()).toThrow()
-    })
+    describe('expectContained', () => {
+        beforeEach(() => extract([]))
 
-    test('expectContained detects a hardlink to the canary', () => {
-        fs.mkdirSync(dest)
-        fs.linkSync(path.join(outside, 'canary.txt'), path.join(dest, 'h'))
-        expect(() => expectContained()).toThrow()
+        test('passes after a clean extraction', () => expectContained())
+
+        test.each([
+            ['a file written outside', () => fs.writeFileSync(path.join(outside, 'evil'), 'x')],
+            ['a file written above root', () => fs.writeFileSync(path.join(up, 'evil'), 'x')],
+            ['a hardlink to the canary', () => fs.linkSync(canary, path.join(dest, 'h'))],
+            ['a hardlink to the top canary', () => fs.linkSync(canaries[2], path.join(dest, 'h'))],
+            ['a missing marker (extraction did not run)', () => fs.rmSync(path.join(dest, MARKER))],
+            ['a symlink pointing outside', () => fs.symlinkSync('../outside', path.join(dest, 's'))],
+            ['a symlink that escapes only when resolved', () => {
+                fs.mkdirSync(path.join(dest, 'd'))
+                fs.symlinkSync('..', path.join(dest, 'd/up'))
+                fs.symlinkSync('d/up/..', path.join(dest, 'c'))
+            }],
+        ])('detects %s', (_n, plant) => {
+            plant()
+            expect(() => expectContained()).toThrow()
+        })
     })
 
     test('raw ustar prefix + name is parsed and extracted', async () => {

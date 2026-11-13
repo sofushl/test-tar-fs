@@ -7,20 +7,29 @@ import tarStream from 'tar-stream'
 import { extractTar } from '../dist/index.js'
 
 export const CANARY = 'ORIGINAL'
+export const MARKER = '__ok__'
 
+// Layout:
+//   sandbox/canary.txt
+//   sandbox/up/canary.txt
+//   sandbox/up/root/{dest/, outside/canary.txt, evil.tar}
+// The two spare levels catch escapes up to three levels above dest.
 // Live bindings, assigned by setup().
-export let root, dest, outside, canary
+export let sandbox, up, root, dest, outside, canary, canaries
 
 export function setup() {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctar-'))
+    sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ctar-'))
+    up = path.join(sandbox, 'up')
+    root = path.join(up, 'root')
     dest = path.join(root, 'dest')
     outside = path.join(root, 'outside')
     canary = path.join(outside, 'canary.txt')
-    fs.mkdirSync(outside)
-    fs.writeFileSync(canary, CANARY)
+    canaries = [canary, path.join(up, 'canary.txt'), path.join(sandbox, 'canary.txt')]
+    fs.mkdirSync(outside, { recursive: true })
+    for (const c of canaries) fs.writeFileSync(c, CANARY)
 }
 
-// Mode-0 directories would block rmSync, so restore access first.
+// Mode-0 directories would block rmSync and readdir, so restore access first.
 function unlockAll(dir) {
     let ents
     try {
@@ -31,11 +40,16 @@ function unlockAll(dir) {
 }
 
 export function teardown() {
-    unlockAll(root)
-    fs.rmSync(root, { recursive: true, force: true })
+    unlockAll(sandbox)
+    fs.rmSync(sandbox, { recursive: true, force: true })
 }
 
+// Every archive starts with this benign entry. expectContained() requires it,
+// so a test cannot pass only because extraction failed before it started.
+const markerName = strip => 'm/'.repeat(strip) + MARKER
+
 // Entries are tar-stream headers: { name, type, linkname?, data?, mode?, pax?, ... }.
+// Note: tar-stream replaces mode 0 with its default; use rawEntry for mode 0.
 async function buildTar(entries) {
     const pack = tarStream.pack()
     for (const { data, ...hdr } of entries) {
@@ -67,12 +81,14 @@ async function run(tar, strip) {
 }
 
 export async function extract(entries, strip = 0) {
-    await run(await buildTar(entries), strip)
+    const marker = { name: markerName(strip), type: 'file', data: 'ok' }
+    await run(await buildTar([marker, ...entries]), strip)
 }
 
 // `blocks` is an array of Buffers (see rawEntry); the end-of-archive marker is appended.
 export async function extractRaw(blocks, strip = 0) {
-    const tar = Buffer.concat([...blocks, Buffer.alloc(1024)])
+    const marker = rawEntry({ name: markerName(strip), data: 'ok' })
+    const tar = Buffer.concat([marker, ...blocks, Buffer.alloc(1024)])
     await run(await pipeToFile(Readable.from([tar])), strip)
 }
 
@@ -80,7 +96,7 @@ function octal(buf, off, len, n) {
     buf.write(n.toString(8).padStart(len - 1, '0') + '\0', off, 'latin1')
 }
 
-// Hand-built ustar header: lets tests set prefix, GNU 'L'/'K' types, and odd bytes.
+// Hand-built ustar header: lets tests set prefix, GNU 'L'/'K' types, mode 0, and odd bytes.
 export function rawEntry({ name = '', prefix = '', linkname = '', type = '0', mode = 0o644, data = '' }) {
     const body = Buffer.from(data)
     const h = Buffer.alloc(512)
@@ -103,6 +119,14 @@ export function rawEntry({ name = '', prefix = '', linkname = '', type = '0', mo
     return Buffer.concat([h, body, pad])
 }
 
+// One PAX record: "<len> <key>=<value>\n", where <len> counts the whole record.
+export function paxRecord(key, value) {
+    const rest = ` ${key}=${value}\n`
+    let n = Buffer.byteLength(rest) + 1
+    while (String(n).length + Buffer.byteLength(rest) !== n) n++
+    return n + rest
+}
+
 // Everything under `dir`, relative, symlinks not followed.
 export function listAll(dir, rel = '') {
     return fs.readdirSync(dir, { withFileTypes: true }).flatMap(d => {
@@ -111,15 +135,40 @@ export function listAll(dir, rel = '') {
     })
 }
 
-export function expectContained() {
-    // 1. canary untouched, nothing new beside dest
-    expect(fs.readFileSync(canary, 'utf8')).toBe(CANARY)
-    expect(fs.readdirSync(outside).sort()).toEqual(['canary.txt'])
-    expect(fs.readdirSync(root).sort()).toEqual(['dest', 'evil.tar', 'outside'])
-    // 2. canary inode not shared with anything in dest (hardlink escape)
-    const ino = fs.statSync(canary).ino
-    for (const p of listAll(dest)) {
-        const st = fs.lstatSync(path.join(dest, p))
-        if (st.isFile()) expect(st.ino).not.toBe(ino)
+const isInside = (dir, p) => p === dir || p.startsWith(dir + path.sep)
+
+// Where a symlink really points. The kernel resolves the longest existing
+// prefix (so `..` after a symlink goes up from the link target, not
+// lexically); the missing tail is joined lexically.
+function linkTarget(link) {
+    const t = fs.readlinkSync(link)
+    const parts = (path.isAbsolute(t) ? t : path.dirname(link) + '/' + t).split('/')
+    for (let k = parts.length; k > 0; k--) {
+        try {
+            return path.join(fs.realpathSync.native(parts.slice(0, k).join('/') || '/'), ...parts.slice(k))
+        } catch { /* missing or looping: try a shorter prefix */ }
     }
+}
+
+export function expectContained() {
+    // 1. canaries untouched, nothing new beside dest or up to two levels above root
+    for (const c of canaries) expect(fs.readFileSync(c, 'utf8')).toBe(CANARY)
+    expect(fs.readdirSync(sandbox).sort()).toEqual(['canary.txt', 'up'])
+    expect(fs.readdirSync(up).sort()).toEqual(['canary.txt', 'root'])
+    expect(fs.readdirSync(root).sort()).toEqual(['dest', 'evil.tar', 'outside'])
+    expect(fs.readdirSync(outside).sort()).toEqual(['canary.txt'])
+    // 2. extraction really ran
+    expect(fs.readFileSync(path.join(dest, MARKER), 'utf8')).toBe('ok')
+    // 3. no hardlink to a canary, and no symlink left in dest that resolves outside it
+    unlockAll(dest)
+    const inodes = canaries.map(c => fs.statSync(c).ino)
+    const realDest = fs.realpathSync.native(dest)
+    const escaping = []
+    for (const p of listAll(dest)) {
+        const abs = path.join(dest, p)
+        const st = fs.lstatSync(abs)
+        if (st.isFile()) expect(inodes).not.toContain(st.ino)
+        if (st.isSymbolicLink() && !isInside(realDest, linkTarget(abs))) escaping.push(p)
+    }
+    expect(escaping).toEqual([])
 }

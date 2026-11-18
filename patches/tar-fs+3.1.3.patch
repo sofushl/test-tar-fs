@@ -1,15 +1,28 @@
-tar-fs 3.1.3: a symlink whose target has a '..' after a name is checked again when the archive ends.
+tar-fs 3.1.3: workaround for symlinks that escape dest through a lexical ".." check.
 
-path.resolve is lexical, so a target such as d/up/.. can look inside dest while
-d/up is (now or later in the archive) a symlink. The kernel then climbs from the
-symlink target. Such links are not rejected when created, because a later entry
-may make them safe (for example by creating a real directory). Instead, they are
-recorded, and when extraction ends (or fails) each one that still resolves
-outside dest is removed. Writes through any symlink in a parent path are already
-refused by the existing validate() check.
+What it fixes: after extraction, no symlink written by the archive that has a ".."
+after a name still resolves outside dest. The check runs when extraction ends
+(finish) or fails (error).
 
-Tests: escape.test.js "each hop ...", "same as above, but ...", "harmless a/../b
-symlink ...", and the "dangling symlinks" block.
+What it does not fix: the cause. The check in onsymlink() is still lexical
+(path.resolve), so a target such as d/up/.. passes while it is unsafe. The patch
+adds a physical check after the fact. It does not stop the link from being created.
+
+Window: between creation and the end of extraction, an escaping link exists in
+dest. Writes in that window are refused by the existing validate() check. The
+write tests (test/symlink-escapes.test.js) show this for seven routes. They do not
+cover every route.
+
+Known limitations:
+- If the stream is destroyed without an error, neither finish nor error fires, so
+  the check does not run and an escaping link can remain.
+- The check uses the Node fs module directly, not opts.fs. A custom fs option does
+  not apply to the check.
+- Escaping links are removed silently, without an error on the entry.
+
+Tests: test/symlink-escapes.test.js (link state, write isolation, dangling and
+harmless a/../b cases). Expected: all pass with this patch; the two link-only tests
+fail without it.
 
 Apply from the repo root:   git apply patches/tar-fs+3.1.3.patch
 Remove:                     git apply -R patches/tar-fs+3.1.3.patch

@@ -57,6 +57,60 @@ describe('symlink escapes', () => {
         expectContained()
     })
 
+    test('harmless a/../b symlink, a is a real directory, survives', async () => {
+        await extract([
+            { name: 'a', type: 'directory' },
+            { name: 'b', type: 'directory' },
+            { name: 'x', type: 'symlink', linkname: 'a/../b' },
+        ])
+        const link = path.join(dest, 'x')
+        expect(fs.lstatSync(link).isSymbolicLink()).toBe(true)
+        expect(fs.readlinkSync(link)).toBe('a/../b')
+        expectContained()
+    })
+
+    describe('dangling symlinks', () => {
+        test('dangling a/../b, later made safe by a real directory a: link survives', async () => {
+            await extract([
+                { name: 'x', type: 'symlink', linkname: 'a/../b' },
+                { name: 'a', type: 'directory' },
+                { name: 'b', type: 'directory' },
+            ])
+            const link = path.join(dest, 'x')
+            expect(fs.lstatSync(link).isSymbolicLink()).toBe(true)
+            expect(fs.readlinkSync(link)).toBe('a/../b')
+            expectContained()
+        })
+
+        test('dangling a/../b, later made unsafe by a -> .., link must not escape', async () => {
+            await extract([
+                { name: 'x', type: 'symlink', linkname: 'a/../b' },
+                { name: 'a', type: 'symlink', linkname: '..' },
+            ])
+            expectContained()
+        })
+
+        test('dangling a/../b, later made unsafe by a -> .., then write through x', async () => {
+            await extract([
+                { name: 'x', type: 'symlink', linkname: 'a/../b' },
+                { name: 'a', type: 'symlink', linkname: '..' },
+                { name: 'x/evil', type: 'file', data: 'x' },
+            ])
+            expect(fs.existsSync(path.join(outside, 'evil'))).toBe(false)
+            expectContained()
+        })
+
+        test('dangling link to a missing name that later becomes a symlink to outside, then write', async () => {
+            await extract([
+                { name: 'x', type: 'symlink', linkname: 'a/b/../../c' },
+                { name: 'a', type: 'symlink', linkname: '../outside' },
+                { name: 'x/evil', type: 'file', data: 'x' },
+            ])
+            expect(fs.existsSync(path.join(outside, 'evil'))).toBe(false)
+            expectContained()
+        })
+    })
+
     test('entries after an unsafe entry stay contained', async () => {
         // tar-fs streams, so earlier entries are written. This checks containment, not atomicity.
         await extract([

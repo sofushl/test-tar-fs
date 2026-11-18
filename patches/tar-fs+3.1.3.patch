@@ -1,29 +1,55 @@
-tar-fs 3.1.3: reject symlink targets with '..' after a normal component.
+tar-fs 3.1.3: a symlink whose target has a '..' after a name is checked again when the archive ends.
 
-The existing check resolves the target lexically. A target like d/up/..
-looks inside dest, but if d/up is (now or later in the archive) a symlink,
-the kernel resolves it outside dest. Tests: escape.test.js "each hop ..."
-and "same as above, but the inner symlink is created after the outer one".
+path.resolve is lexical, so a target such as d/up/.. can look inside dest while
+d/up is (now or later in the archive) a symlink. The kernel then climbs from the
+symlink target. Such links are not rejected when created, because a later entry
+may make them safe (for example by creating a real directory). Instead, they are
+recorded, and when extraction ends (or fails) each one that still resolves
+outside dest is removed. Writes through any symlink in a parent path are already
+refused by the existing validate() check.
+
+Tests: escape.test.js "each hop ...", "same as above, but ...", "harmless a/../b
+symlink ...", and the "dangling symlinks" block.
 
 Apply from the repo root:   git apply patches/tar-fs+3.1.3.patch
 Remove:                     git apply -R patches/tar-fs+3.1.3.patch
 
 --- a/node_modules/tar-fs/index.js
 +++ b/node_modules/tar-fs/index.js
-@@ -223,6 +223,9 @@
+@@ -132,6 +132,7 @@
+   const umask = typeof opts.umask === 'number' ? ~opts.umask : ~processUmask()
+   const strict = opts.strict !== false
+   const validateSymLinks = opts.validateSymlinks !== false
++  const deferred = [] // names of symlinks checked again when the archive ends
+ 
+   let map = opts.map || noop
+   let dmode = typeof opts.dmode === 'number' ? opts.dmode : 0
+@@ -149,6 +150,11 @@
+   }
+ 
+   extract.on('entry', onentry)
++  // Symlinks with a '..' after a name may only be safe once later entries have run.
++  // Also sweep on error: an aborted extraction must not leave an escaping link.
++  const sweep = function () { removeEscapingLinks(cwd, deferred) }
++  extract.on('finish', sweep)
++  extract.on('error', sweep)
+ 
+   if (opts.finish) extract.on('finish', opts.finish)
+ 
+@@ -223,6 +229,7 @@
          const dst = path.resolve(path.dirname(name), header.linkname)
          // strip shifts the resolution anchor, so a relative linkname may now escape - reject regardless of validateSymlinks
          if (!inCwd(dst) && (validateSymLinks || opts.strip)) return next(new Error(name + ' is not a valid symlink'))
-+        // path.resolve above is lexical. A '..' after a normal component climbs from wherever that
-+        // component points, and it can be (now or later in the archive) a symlink - reject it.
-+        if (validateSymLinks && hasInnerDotDot(header.linkname)) return next(new Error(name + ' is not a valid symlink'))
++        if (validateSymLinks && hasInnerDotDot(header.linkname)) deferred.push(name)
  
          validateNotSymlink(xfs, dst, path.join(cwd, '.'), function (err, valid) {
            if (err) return next(err)
-@@ -335,6 +338,18 @@
+@@ -335,6 +342,55 @@
    }
  }
  
++// path.resolve is lexical, so a '..' after a name can climb somewhere else
++// once that name is a symlink. Only the physical check below is reliable.
 +function hasInnerDotDot (linkname) {
 +  let down = false
 +  for (const part of linkname.split('/')) {
@@ -34,6 +60,41 @@ Remove:                     git apply -R patches/tar-fs+3.1.3.patch
 +    }
 +  }
 +  return false
++}
++
++// Run once the archive has ended. A deferred link stays only if it still
++// resolves inside root. Missing names count lexically, as in the test helper.
++function removeEscapingLinks (root, links) {
++  const realRoot = fs.realpathSync.native(root)
++  for (const link of links) {
++    let st
++    try {
++      st = fs.lstatSync(link)
++    } catch (err) {
++      continue // replaced or removed later in the archive
++    }
++    if (!st.isSymbolicLink()) continue
++    if (!isInside(realRoot, physicalTarget(link))) fs.unlinkSync(link)
++  }
++}
++
++function physicalTarget (link) {
++  const t = fs.readlinkSync(link)
++  const raw = path.isAbsolute(t) ? t : path.dirname(link) + path.sep + t
++  const parts = raw.split(path.sep)
++  for (let k = parts.length; k > 0; k--) {
++    try {
++      const base = fs.realpathSync.native(parts.slice(0, k).join(path.sep) || path.sep)
++      return path.join(base, ...parts.slice(k))
++    } catch (err) {
++      // missing or looping prefix: try a shorter one
++    }
++  }
++  return raw
++}
++
++function isInside (root, p) {
++  return p === root || p.startsWith(root + path.sep)
 +}
 +
  function validateNotSymlink (fs, name, root, cb) {

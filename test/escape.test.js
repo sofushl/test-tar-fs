@@ -1,6 +1,6 @@
 import fs from 'fs'
 import path from 'path'
-import { root, dest, outside, canary, canaries, setup, teardown, extract, expectContained } from './helpers.js'
+import { root, dest, outside, canary, canaries, setup, teardown, extract, expectContained, CANARY } from './helpers.js'
 
 beforeEach(setup)
 afterEach(teardown)
@@ -107,6 +107,31 @@ describe('symlink escapes', () => {
                 { name: 'x/evil', type: 'file', data: 'x' },
             ])
             expect(fs.existsSync(path.join(outside, 'evil'))).toBe(false)
+            expectContained()
+        })
+    })
+
+    describe('writes through an escaping symlink', () => {
+        // d/up -> '..' (dest), up2 -> 'd/up/..' (escapes dest). Each write entry
+        // tries to land outside dest through up2 or through d/up.
+        const base = [
+            { name: 'd', type: 'directory' },
+            { name: 'd/up', type: 'symlink', linkname: '..' },
+            { name: 'up2', type: 'symlink', linkname: 'd/up/..' },
+        ]
+
+        test.each([
+            ['plain file', { name: 'up2/evil', type: 'file', data: 'x' }, 'evil'],
+            ['nested file', { name: 'up2/a/b/evil', type: 'file', data: 'x' }, 'a/b/evil'],
+            ['dotdot file', { name: 'up2/up2/../outside/evil', type: 'file', data: 'x' }, 'evil'],
+            ['through d/up', { name: 'd/up/../outside/evil', type: 'file', data: 'x' }, 'evil'],
+            ['directory', { name: 'up2/dir', type: 'directory' }, 'dir'],
+            ['hardlink to canary', { name: 'h', type: 'link', linkname: 'd/up/../outside/canary.txt' }, null],
+            ['overwrite canary via escaping name', { name: 'up2/canary.txt', type: 'file', data: 'x' }, null],
+        ])('%s', async (_n, entry, rel) => {
+            await extract([...base, entry])
+            if (rel) expect(fs.existsSync(path.join(outside, rel))).toBe(false)
+            expect(fs.readFileSync(path.join(outside, 'canary.txt'), 'utf8')).toBe(CANARY)
             expectContained()
         })
     })
